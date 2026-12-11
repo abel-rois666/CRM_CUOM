@@ -67,10 +67,15 @@ export const useCRMData = (session: Session | null, userRole?: 'admin' | 'adviso
   const lastFetchedToken = useRef<string | undefined>(undefined);
   const processedIds = useRef<Set<string>>(new Set());
   const leadsRef = useRef<Lead[]>([]);
+  const profilesRef = useRef<Profile[]>([]);
 
   useEffect(() => {
     leadsRef.current = leads;
   }, [leads]);
+
+  useEffect(() => {
+    profilesRef.current = profiles;
+  }, [profiles]);
 
   // Función de utilidad para limpiar texto (cliente)
   const normalizeSearchTerm = (text: string) => {
@@ -332,6 +337,41 @@ export const useCRMData = (session: Session | null, userRole?: 'admin' | 'adviso
           }
         }
       )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'follow_ups' },
+        (payload) => {
+          if (payload.eventType === 'INSERT') {
+            const newNote = payload.new as any;
+            if (!newNote?.lead_id || !newNote?.id) return;
+
+            const authorObj = profilesRef.current.find(p => p.id === newNote.created_by) || null;
+            const hydratedNote = {
+              ...newNote,
+              created_by: authorObj ? { full_name: authorObj.full_name } : newNote.created_by
+            };
+
+            setLeads(prev => prev.map(l => {
+              if (l.id !== newNote.lead_id) return l;
+              const currentNotes = l.follow_ups || [];
+              if (currentNotes.some(f => f.id === newNote.id)) return l;
+              return {
+                ...l,
+                follow_ups: [...currentNotes, hydratedNote]
+              };
+            }));
+            fetchMetrics();
+          } else if (payload.eventType === 'DELETE') {
+            const deletedId = payload.old?.id;
+            if (!deletedId) return;
+            setLeads(prev => prev.map(l => ({
+              ...l,
+              follow_ups: (l.follow_ups || []).filter(f => f.id !== deletedId)
+            })));
+            fetchMetrics();
+          }
+        }
+      )
       .subscribe();
 
     return () => {
@@ -342,8 +382,22 @@ export const useCRMData = (session: Session | null, userRole?: 'admin' | 'adviso
   // --- HELPERS LOCALES ---
 
   const updateLocalLead = useCallback((updatedLead: Lead) => {
-    setLeads(prev => prev.map(l => l.id === updatedLead.id ? updatedLead : l));
+    setLeads(prev => prev.map(l => {
+      if (l.id !== updatedLead.id) return l;
+      return {
+        ...l,
+        ...updatedLead,
+        appointments: updatedLead.appointments ?? l.appointments,
+        follow_ups: updatedLead.follow_ups ?? l.follow_ups,
+        status_history: updatedLead.status_history ?? l.status_history,
+      };
+    }));
     fetchMetrics(); // Actualizar métricas al editar
+  }, [fetchMetrics]);
+
+  const patchLocalLead = useCallback((leadId: string, updater: (prevLead: Lead) => Lead) => {
+    setLeads(prev => prev.map(l => (l.id === leadId ? updater(l) : l)));
+    fetchMetrics();
   }, [fetchMetrics]);
 
   const addLocalLead = useCallback((newLead: Lead) => {
@@ -413,6 +467,7 @@ export const useCRMData = (session: Session | null, userRole?: 'admin' | 'adviso
     unreadWhatsAppCount, // <--- EXPOSED
 
     updateLocalLead,
+    patchLocalLead,
     addLocalLead,
     removeLocalLead,
     removeManyLocalLeads,

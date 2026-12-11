@@ -148,7 +148,8 @@ const LeadList: React.FC<LeadListProps> = ({
         programId: currentFilters.programId,
         searchTerm: currentFilters.searchTerm,
         quickFilter: quickFilter, // [NEW] Pass quick filter
-        userId: currentUser?.id // [NEW] Pass user ID for RPC security
+        userId: currentUser?.id, // [NEW] Pass user ID for RPC security
+        userRole: userRole
     }, viewMode === 'kanban');
 
     // [FIX] Sync external updates to Kanban state
