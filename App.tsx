@@ -58,6 +58,7 @@ const AppContent: React.FC = () => {
     setWhatsappTemplates,
     setEmailTemplates,
     updateLocalLead,
+    patchLocalLead,
     addLocalLead,
     removeLocalLead,
     removeManyLocalLeads,
@@ -110,8 +111,17 @@ const AppContent: React.FC = () => {
   React.useEffect(() => {
     const handleOpenWhatsAppEvent = async (e: any) => {
       const leadId = e.detail;
-      // Fetch the full lead to pass it to the modal
-      const { data, error } = await supabase.from('leads').select('*').eq('id', leadId).single();
+      // Fetch the full lead with relations to pass it to the modal
+      const { data } = await supabase
+        .from('leads')
+        .select(`
+          *,
+          follow_ups(*, created_by(full_name)),
+          appointments(*, created_by(full_name)),
+          status_history(*, created_by(full_name))
+        `)
+        .eq('id', leadId)
+        .single();
       if (data) {
         // Redirigir a la sección de conversación de whats app en la ficha del lead (LeadDetailModal)
         openModal('detailView', { lead: data, initialTab: 'whatsapp' });
@@ -168,9 +178,25 @@ const AppContent: React.FC = () => {
 
     if (error) {
       console.error("Error fetching lead details", error);
-    } else {
-      // Update with full data
-      updateModalData('detailView', { lead: data, initialTab: tab });
+      toastError(`No se pudo sincronizar el historial completo: ${error.message}`);
+    } else if (data) {
+      // Actualización funcional que preserva cualquier nota/cita agregada mientras el SELECT estaba en vuelo
+      updateModalData('detailView', (prevData: any) => {
+        if (!prevData || prevData.lead?.id !== lead.id) return prevData;
+
+        const serverFollowUps = data.follow_ups || [];
+        const localFollowUps = prevData.lead?.follow_ups || [];
+        const serverFollowUpIds = new Set(serverFollowUps.map((f: any) => f.id));
+        const unsyncedFollowUps = localFollowUps.filter((f: any) => f?.id && !serverFollowUpIds.has(f.id));
+
+        return {
+          ...prevData,
+          lead: {
+            ...data,
+            follow_ups: [...serverFollowUps, ...unsyncedFollowUps]
+          }
+        };
+      });
     }
   };
 
@@ -288,7 +314,7 @@ const AppContent: React.FC = () => {
   };
 
   const handleUpdateLeadDetails = async (leadId: string, updates: any) => {
-    const oldLead = leads.find(l => l.id === leadId);
+    const oldLead = leads.find(l => l.id === leadId) || (modals.detailView.data?.lead?.id === leadId ? modals.detailView.data.lead : undefined);
 
     const { data: leadData, error } = await supabase
       .from('leads')
@@ -299,6 +325,7 @@ const AppContent: React.FC = () => {
 
     if (error) { toastError(`Error: ${error.message}`); return; }
 
+    const authorId = profile?.id || session?.user?.id || null;
     let newHistoryItem: any = null;
     if (oldLead && updates.status_id && updates.status_id !== oldLead.status_id) {
       const { data: historyData } = await supabase.from('status_history').insert({
@@ -306,105 +333,164 @@ const AppContent: React.FC = () => {
         new_status_id: updates.status_id,
         lead_id: leadId,
         date: new Date().toISOString(),
-        created_by: profile?.id
+        created_by: authorId
       } as any).select().single();
 
       if (historyData) {
-        newHistoryItem = { ...historyData, created_by: profile };
+        newHistoryItem = { ...historyData, created_by: profile || { full_name: session?.user?.email || 'Asesor' } };
       }
     }
 
-    const updatedLeadComplete = {
+    // Actualización funcional en lista paginada: NUNCA pisa follow_ups ni appointments con arreglos vacíos
+    patchLocalLead(leadId, (prevLead) => ({
+      ...prevLead,
+      ...leadData,
+      appointments: prevLead.appointments || [],
+      follow_ups: prevLead.follow_ups || [],
+      status_history: newHistoryItem
+        ? [...(prevLead.status_history || []), newHistoryItem]
+        : (prevLead.status_history || [])
+    }));
+
+    // Actualización funcional del modal de detalle: conserva las notas actuales en pantalla
+    let syncedForKanban: Lead | null = null;
+    updateModalData('detailView', (prevData: any) => {
+      if (!prevData || prevData.lead?.id !== leadId) return prevData;
+      const prevModalLead = prevData.lead;
+      const nextLead = {
+        ...prevModalLead,
+        ...leadData,
+        appointments: prevModalLead.appointments || [],
+        follow_ups: prevModalLead.follow_ups || [],
+        status_history: newHistoryItem
+          ? [...(prevModalLead.status_history || []), newHistoryItem]
+          : (prevModalLead.status_history || [])
+      };
+      syncedForKanban = nextLead as Lead;
+      return { ...prevData, lead: nextLead };
+    });
+
+    const fallbackComplete = (syncedForKanban || {
       ...oldLead,
       ...leadData,
-      appointments: oldLead?.appointments || [],
-      follow_ups: oldLead?.follow_ups || [],
-      status_history: newHistoryItem
-        ? [...(oldLead?.status_history || []), newHistoryItem]
-        : (oldLead?.status_history || [])
-    };
+      ...(oldLead?.appointments ? { appointments: oldLead.appointments } : {}),
+      ...(oldLead?.follow_ups ? { follow_ups: oldLead.follow_ups } : {}),
+      ...(oldLead?.status_history || newHistoryItem
+        ? { status_history: newHistoryItem ? [...(oldLead?.status_history || []), newHistoryItem] : oldLead?.status_history }
+        : {})
+    }) as Lead;
 
-    updateLocalLead(updatedLeadComplete as Lead);
+    setLastUpdatedLead(fallbackComplete);
 
-    // Sync detail view
-    if (modals.detailView.isOpen && modals.detailView.data?.lead?.id === leadId) {
-      updateModalData('detailView', { ...modals.detailView.data, lead: updatedLeadComplete });
-    }
-
-    setLastUpdatedLead(updatedLeadComplete as Lead);
-
-    if (updates.status_id) checkAndTriggerAutomation(updates.status_id, updatedLeadComplete as Lead);
+    if (updates.status_id) checkAndTriggerAutomation(updates.status_id, fallbackComplete);
   };
 
   const handleTransferLead = async (leadId: string, newAdvisorId: string, reason: string) => {
-    const oldLead = leads.find(l => l.id === leadId);
+    const oldLead = leads.find(l => l.id === leadId) || (modals.detailView.data?.lead?.id === leadId ? modals.detailView.data.lead : undefined);
     const oldAdvisorName = profiles.find(p => p.id === oldLead?.advisor_id)?.full_name || 'Desconocido';
     const newAdvisorName = profiles.find(p => p.id === newAdvisorId)?.full_name || 'Desconocido';
     const transferNote = `🔄 TRANSICIÓN DE ASESOR\nDe: ${oldAdvisorName}\nA: ${newAdvisorName}\nMotivo: ${reason}`;
+    const authorId = profile?.id || session?.user?.id || null;
 
     const { data: followUpData } = await supabase.from('follow_ups').insert({
       lead_id: leadId,
       date: new Date().toISOString(),
       notes: transferNote,
-      created_by: profile?.id
-    } as any).select().single();
+      created_by: authorId
+    } as any).select('*, created_by(full_name)').single();
 
     const { error: updateError } = await supabase.rpc('transfer_lead', { lead_id: leadId, new_advisor_id: newAdvisorId });
 
     if (updateError) { toastError(`Error: ${updateError.message}`); return; }
 
-    if (oldLead) {
-      const newFollowUpWithProfile = followUpData ? { ...followUpData, created_by: profile } : null;
+    const authorProfile = followUpData?.created_by && typeof followUpData.created_by === 'object'
+      ? followUpData.created_by
+      : (profile || { full_name: session?.user?.email || 'Asesor' });
+    const newFollowUpWithProfile = followUpData ? { ...followUpData, created_by: authorProfile } : null;
 
-      const updated = {
-        ...oldLead,
+    if (profile?.role === 'advisor' && profile.id !== newAdvisorId) {
+      removeLocalLead(leadId);
+      closeModal('detailView');
+    } else {
+      patchLocalLead(leadId, (prevLead) => ({
+        ...prevLead,
         advisor_id: newAdvisorId,
-        follow_ups: newFollowUpWithProfile ? [...(oldLead.follow_ups || []), newFollowUpWithProfile] : oldLead.follow_ups
-      };
+        follow_ups: newFollowUpWithProfile && !(prevLead.follow_ups || []).some(f => f.id === newFollowUpWithProfile.id)
+          ? [...(prevLead.follow_ups || []), newFollowUpWithProfile]
+          : prevLead.follow_ups
+      }));
 
-      if (profile?.role === 'advisor' && profile.id !== newAdvisorId) {
-        removeLocalLead(leadId);
-        // Close detail if open for this lead
-        if (modals.detailView.isOpen && modals.detailView.data?.lead?.id === leadId) {
-          closeModal('detailView');
-        }
-      } else {
-        updateLocalLead(updated);
-        // Sync detail view
-        if (modals.detailView.isOpen && modals.detailView.data?.lead?.id === leadId) {
-          updateModalData('detailView', { ...modals.detailView.data, lead: updated });
-        }
-      }
-      success("Lead transferido.");
+      updateModalData('detailView', (prevData: any) => {
+        if (!prevData || prevData.lead?.id !== leadId) return prevData;
+        const prevModalLead = prevData.lead;
+        const nextFollowUps = newFollowUpWithProfile && !(prevModalLead.follow_ups || []).some((f: any) => f.id === newFollowUpWithProfile.id)
+          ? [...(prevModalLead.follow_ups || []), newFollowUpWithProfile]
+          : prevModalLead.follow_ups;
+        const updated = { ...prevModalLead, advisor_id: newAdvisorId, follow_ups: nextFollowUps };
+        setLastUpdatedLead(updated);
+        return { ...prevData, lead: updated };
+      });
     }
+    success("Lead transferido.");
   };
 
-  // Función central para añadir notas (usada por modales y manual)
-  const handleAddFollowUp = async (leadId: string, followUp: any) => {
-    const { data, error } = await supabase.from('follow_ups').insert({
-      ...followUp,
-      lead_id: leadId,
-      created_by: profile?.id
-    } as any).select().single();
+  // Función central para añadir notas (usada por modales, IA y manual)
+  const handleAddFollowUp = async (leadId: string, followUp: any): Promise<boolean> => {
+    const authorId = profile?.id || session?.user?.id || null;
 
-    if (error) { toastError("Error al guardar."); return; }
+    const { data, error } = await supabase
+      .from('follow_ups')
+      .insert({
+        ...followUp,
+        lead_id: leadId,
+        created_by: authorId
+      } as any)
+      .select('*, created_by(full_name)')
+      .single();
 
-    // Actualizar si está en memoria
-    const l = leads.find(l => l.id === leadId);
-    if (l && data) {
-      const newFollowUp = { ...data, created_by: profile };
-      const up = { ...l, follow_ups: [...(l.follow_ups || []), newFollowUp] };
-      updateLocalLead(up);
+    if (error || !data) {
+      console.error('Error guardando nota:', error);
+      toastError(`Error al guardar la nota: ${error?.message || 'Sin respuesta del servidor'}`);
+      return false;
     }
 
-    // Actualizar el modal de detalles si está abierto
-    if (modals.detailView.isOpen && modals.detailView.data?.lead?.id === leadId && data) {
-      const newFollowUp = { ...data, created_by: profile };
-      const prevLead = modals.detailView.data.lead;
-      const updatedLead = { ...prevLead, follow_ups: [...(prevLead.follow_ups || []), newFollowUp] };
-      updateModalData('detailView', { ...modals.detailView.data, lead: updatedLead });
+    const authorProfile = data.created_by && typeof data.created_by === 'object'
+      ? data.created_by
+      : (profile || { full_name: session?.user?.email || 'Asesor' });
+
+    const newFollowUp = { ...data, created_by: authorProfile };
+
+    // 1. Actualizar atómicamente si está en la página actual de leads
+    let updatedRef: Lead | null = null;
+    patchLocalLead(leadId, (prevLead) => {
+      const prevNotes = prevLead.follow_ups || [];
+      if (prevNotes.some(f => f.id === newFollowUp.id)) {
+        updatedRef = prevLead;
+        return prevLead;
+      }
+      const next = { ...prevLead, follow_ups: [...prevNotes, newFollowUp] };
+      updatedRef = next;
+      return next;
+    });
+
+    // 2. Actualizar atómicamente el modal de detalles si está abierto (evita stale closures)
+    updateModalData('detailView', (prevData: any) => {
+      if (!prevData || prevData.lead?.id !== leadId) return prevData;
+      const prevLead = prevData.lead;
+      const prevNotes = prevLead.follow_ups || [];
+      if (prevNotes.some((f: any) => f.id === newFollowUp.id)) return prevData;
+      const updatedLead = { ...prevLead, follow_ups: [...prevNotes, newFollowUp] };
+      updatedRef = updatedLead;
+      return { ...prevData, lead: updatedLead };
+    });
+
+    // 3. Sincronizar también vista Kanban si está activa
+    if (updatedRef) {
+      setLastUpdatedLead(updatedRef);
     }
+
     success("Nota guardada.");
+    return true;
   };
 
   // Función callback para modales de mensaje
@@ -419,27 +505,33 @@ const AppContent: React.FC = () => {
     const { error } = await supabase.from('follow_ups').delete().eq('id', followUpId);
     if (error) { toastError("Error al eliminar."); return; }
 
-    const l = leads.find(l => l.id === leadId);
-    if (l) {
-      const up = { ...l, follow_ups: (l.follow_ups || []).filter(f => f.id !== followUpId) };
-      updateLocalLead(up);
-    }
-    // Sync detail
-    if (modals.detailView.isOpen && modals.detailView.data?.lead?.id === leadId) {
-      const prevLead = modals.detailView.data.lead;
+    let updatedRef: Lead | null = null;
+    patchLocalLead(leadId, (prevLead) => {
+      const next = { ...prevLead, follow_ups: (prevLead.follow_ups || []).filter(f => f.id !== followUpId) };
+      updatedRef = next;
+      return next;
+    });
+
+    updateModalData('detailView', (prevData: any) => {
+      if (!prevData || prevData.lead?.id !== leadId) return prevData;
+      const prevLead = prevData.lead;
       const updatedLead = { ...prevLead, follow_ups: (prevLead.follow_ups || []).filter((f: any) => f.id !== followUpId) };
-      updateModalData('detailView', { ...modals.detailView.data, lead: updatedLead });
-    }
+      updatedRef = updatedLead;
+      return { ...prevData, lead: updatedLead };
+    });
+
+    if (updatedRef) setLastUpdatedLead(updatedRef);
     success("Nota eliminada.");
   };
 
   const handleSaveAppointment = async (leadId: string, appointmentData: any, appointmentIdToEdit?: string) => {
     const citadoStatusId = statuses.find(s => s.name === 'Con Cita')?.id;
-    let savedAppointment;
+    let savedAppointment: any;
+    const authorId = profile?.id || session?.user?.id || null;
 
     const payload = {
       ...appointmentData,
-      created_by: profile?.id
+      created_by: authorId
     };
 
     if (appointmentIdToEdit) {
@@ -452,45 +544,38 @@ const AppContent: React.FC = () => {
 
     if (citadoStatusId) await handleUpdateLeadDetails(leadId, { status_id: citadoStatusId });
 
-    const l = leads.find(l => l.id === leadId);
-    if (l && savedAppointment) {
-      const oldAppt = l.appointments?.find(a => a.id === savedAppointment.id) || {} as any;
+    if (savedAppointment) {
+      const authorObj = profile || { full_name: session?.user?.email || 'Asesor' };
 
-      const apptWithProfile = {
-        ...oldAppt, // Keep old props (like status if not returned)
-        ...savedAppointment, // Overwrite with new DB data
-        status: savedAppointment.status || oldAppt.status || 'scheduled', // [FIX] Robust fallback
-        created_by: profile // Ensure profile object is present for UI
+      const mergeAppointments = (existingApps: any[] = []) => {
+        const oldAppt = existingApps.find((a: any) => a.id === savedAppointment.id) || {};
+        const apptWithProfile = {
+          ...oldAppt,
+          ...savedAppointment,
+          status: savedAppointment.status || oldAppt.status || 'scheduled',
+          created_by: authorObj
+        };
+        if (appointmentIdToEdit) {
+          return existingApps.map((a: any) => a.id === appointmentIdToEdit ? apptWithProfile : a);
+        }
+        if (existingApps.some((a: any) => a.id === apptWithProfile.id)) {
+          return existingApps;
+        }
+        return [...existingApps, apptWithProfile];
       };
 
-      let newApps = l.appointments || [];
+      patchLocalLead(leadId, (prevLead) => ({
+        ...prevLead,
+        appointments: mergeAppointments(prevLead.appointments || [])
+      }));
 
-      if (appointmentIdToEdit) {
-        newApps = newApps.map(a => a.id === appointmentIdToEdit ? apptWithProfile : a);
-      } else {
-        newApps = [...newApps, apptWithProfile];
-      }
-
-      const up = { ...l, appointments: newApps };
-      updateLocalLead(up);
-    }
-
-    // Sync detail
-    if (modals.detailView.isOpen && modals.detailView.data?.lead?.id === leadId && savedAppointment) {
-      const prevLead = modals.detailView.data.lead;
-      const oldAppt = prevLead.appointments?.find((a: any) => a.id === savedAppointment.id) || {} as any;
-      const apptWithProfile = {
-        ...oldAppt,
-        ...savedAppointment,
-        status: savedAppointment.status || oldAppt.status || 'scheduled',
-        created_by: profile
-      };
-
-      let newApps = prevLead.appointments || [];
-      if (appointmentIdToEdit) newApps = newApps.map((a: any) => a.id === appointmentIdToEdit ? apptWithProfile : a);
-      else newApps = [...newApps, apptWithProfile];
-
-      updateModalData('detailView', { ...modals.detailView.data, lead: { ...prevLead, appointments: newApps } });
+      updateModalData('detailView', (prevData: any) => {
+        if (!prevData || prevData.lead?.id !== leadId) return prevData;
+        const prevLead = prevData.lead;
+        const nextLead = { ...prevLead, appointments: mergeAppointments(prevLead.appointments || []) };
+        setLastUpdatedLead(nextLead);
+        return { ...prevData, lead: nextLead };
+      });
     }
   };
 
@@ -498,32 +583,30 @@ const AppContent: React.FC = () => {
     const { data, error } = await supabase.from('appointments').update({ status } as any).eq('id', appointmentId).select().single();
     if (error) { toastError("Error actualizando."); return; }
 
-    const l = leads.find(l => l.id === leadId);
-    if (l && data) {
-      const apptWithProfile = { ...data, created_by: profile };
-      const newApps = (l.appointments || []).map(a => a.id === appointmentId ? { ...a, ...apptWithProfile } : a);
-      const up = { ...l, appointments: newApps };
-      updateLocalLead(up);
-    }
+    if (data) {
+      const apptWithProfile = { ...data, created_by: profile || { full_name: session?.user?.email || 'Asesor' } };
 
-    // Sync detail
-    if (modals.detailView.isOpen && modals.detailView.data?.lead?.id === leadId && data) {
-      const apptWithProfile = { ...data, created_by: profile };
-      const prevLead = modals.detailView.data.lead;
-      const newApps = (prevLead.appointments || []).map((a: any) => a.id === appointmentId ? { ...a, ...apptWithProfile } : a);
-      updateModalData('detailView', { ...modals.detailView.data, lead: { ...prevLead, appointments: newApps } });
+      patchLocalLead(leadId, (prevLead) => ({
+        ...prevLead,
+        appointments: (prevLead.appointments || []).map(a => a.id === appointmentId ? { ...a, ...apptWithProfile } : a)
+      }));
+
+      updateModalData('detailView', (prevData: any) => {
+        if (!prevData || prevData.lead?.id !== leadId) return prevData;
+        const prevLead = prevData.lead;
+        const newApps = (prevLead.appointments || []).map((a: any) => a.id === appointmentId ? { ...a, ...apptWithProfile } : a);
+        return { ...prevData, lead: { ...prevLead, appointments: newApps } };
+      });
     }
 
     status === 'completed' ? success("Completada.") : info("Cancelada.");
   };
 
   const handleDeleteAppointment = async (leadId: string, appointmentId: string) => {
-    // [LOGGING] Find appointment details to annotate 'deleted' status
-    const l = leads.find(l => l.id === leadId);
-    const apptToDelete = l?.appointments?.find(a => a.id === appointmentId);
+    const refLead = leads.find(l => l.id === leadId) || (modals.detailView.data?.lead?.id === leadId ? modals.detailView.data.lead : undefined);
+    const apptToDelete = refLead?.appointments?.find((a: any) => a.id === appointmentId);
     const originalDetails = apptToDelete?.details || '';
 
-    // [SOFT DELETE] Update status to 'canceled' instead of deleting
     const { data, error } = await supabase
       .from('appointments')
       .update({
@@ -536,22 +619,19 @@ const AppContent: React.FC = () => {
 
     if (error) { toastError("Error eliminando."); return; }
 
-    const profilePart = { created_by: profile };
-    const updatedAppt = { ...data, ...profilePart };
+    const updatedAppt = { ...data, created_by: profile || { full_name: session?.user?.email || 'Asesor' } };
 
-    if (l) {
-      // Update local state: Replace the appointment with the canceled version
-      const newApps = (l.appointments || []).map(a => a.id === appointmentId ? { ...a, ...updatedAppt } : a);
-      const up = { ...l, appointments: newApps };
-      updateLocalLead(up);
-    }
+    patchLocalLead(leadId, (prevLead) => ({
+      ...prevLead,
+      appointments: (prevLead.appointments || []).map(a => a.id === appointmentId ? { ...a, ...updatedAppt } : a)
+    }));
 
-    // Sync detail
-    if (modals.detailView.isOpen && modals.detailView.data?.lead?.id === leadId) {
-      const prevLead = modals.detailView.data.lead;
+    updateModalData('detailView', (prevData: any) => {
+      if (!prevData || prevData.lead?.id !== leadId) return prevData;
+      const prevLead = prevData.lead;
       const newApps = (prevLead.appointments || []).map((a: any) => a.id === appointmentId ? { ...a, ...updatedAppt } : a);
-      updateModalData('detailView', { ...modals.detailView.data, lead: { ...prevLead, appointments: newApps } });
-    }
+      return { ...prevData, lead: { ...prevLead, appointments: newApps } };
+    });
 
     success("Cita eliminada (movida a historial).");
   };

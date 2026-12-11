@@ -6,30 +6,52 @@ import Button from './common/Button';
 interface FollowUpFormModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onSave: (data: { date: string; notes: string; interaction_types: string[] }) => void;
+  onSave: (data: { date: string; notes: string; interaction_types: string[] }) => Promise<boolean | void> | void;
 }
 
+/** Devuelve YYYY-MM-DD en hora local del equipo (evita salto al día siguiente tras las 18:00 hrs UTC-6) */
+const getLocalTodayString = (): string => {
+  const now = new Date();
+  const year = now.getFullYear();
+  const month = String(now.getMonth() + 1).padStart(2, '0');
+  const day = String(now.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+};
+
 const FollowUpFormModal: React.FC<FollowUpFormModalProps> = ({ isOpen, onClose, onSave }) => {
-  const [date, setDate] = useState(new Date().toISOString().split('T')[0]);
+  const [date, setDate] = useState(getLocalTodayString());
   const [notes, setNotes] = useState('');
   const [selectedTypes, setSelectedTypes] = useState<string[]>([]);
+  const [isSaving, setIsSaving] = useState(false);
 
   useEffect(() => {
     if (isOpen) {
-      setDate(new Date().toISOString().split('T')[0]);
+      setDate(getLocalTodayString());
       setNotes('');
       setSelectedTypes([]);
+      setIsSaving(false);
     }
   }, [isOpen]);
 
-  const handleSave = () => {
-    if (notes.trim()) {
-      onSave({ date, notes: notes.trim(), interaction_types: selectedTypes });
+  const handleSave = async () => {
+    if (!notes.trim() || isSaving) return;
+    setIsSaving(true);
+    try {
+      const result = await onSave({
+        date,
+        notes: notes.trim(),
+        interaction_types: selectedTypes
+      });
+      if (result !== false) {
+        onClose();
+      }
+    } finally {
+      setIsSaving(false);
     }
   };
 
   const toggleType = (type: string) => {
-    setSelectedTypes(prev => 
+    setSelectedTypes(prev =>
       prev.includes(type) ? prev.filter(t => t !== type) : [...prev, type]
     );
   };
@@ -42,11 +64,12 @@ const FollowUpFormModal: React.FC<FollowUpFormModalProps> = ({ isOpen, onClose, 
           <input
             type="date"
             value={date}
+            disabled={isSaving}
             onChange={(e) => setDate(e.target.value)}
             className="w-full px-4 py-2 border border-gray-300 dark:border-slate-600 dark:bg-slate-700 dark:text-white rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"
           />
         </div>
-        
+
         <div>
           <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">TIPO DE INTERACCIÓN</label>
           <div className="flex flex-wrap gap-3">
@@ -54,6 +77,7 @@ const FollowUpFormModal: React.FC<FollowUpFormModalProps> = ({ isOpen, onClose, 
               <label key={type} className="flex items-center space-x-2 cursor-pointer bg-gray-50 dark:bg-slate-700/50 px-3 py-2 rounded-lg border border-gray-200 dark:border-slate-600 hover:bg-gray-100 dark:hover:bg-slate-600 transition-colors">
                 <input
                   type="checkbox"
+                  disabled={isSaving}
                   checked={selectedTypes.includes(type)}
                   onChange={() => toggleType(type)}
                   className="rounded text-brand-primary focus:ring-brand-primary dark:bg-slate-800 dark:border-slate-500"
@@ -68,6 +92,7 @@ const FollowUpFormModal: React.FC<FollowUpFormModalProps> = ({ isOpen, onClose, 
           <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">NOTAS DE LA CONVERSACIÓN <span className="text-red-500">*</span></label>
           <textarea
             value={notes}
+            disabled={isSaving}
             onChange={(e) => setNotes(e.target.value)}
             className="w-full px-4 py-2 border border-gray-300 dark:border-slate-600 dark:bg-slate-700 dark:text-white rounded-lg focus:ring-2 focus:ring-blue-500 outline-none resize-none"
             rows={4}
@@ -76,8 +101,10 @@ const FollowUpFormModal: React.FC<FollowUpFormModalProps> = ({ isOpen, onClose, 
         </div>
       </div>
       <div className="flex justify-end mt-6 space-x-3">
-        <Button variant="ghost" onClick={onClose}>Cancelar</Button>
-        <Button variant="primary" onClick={handleSave} disabled={!notes.trim()}>Guardar Nota</Button>
+        <Button variant="ghost" onClick={onClose} disabled={isSaving}>Cancelar</Button>
+        <Button variant="primary" onClick={handleSave} disabled={!notes.trim() || isSaving}>
+          {isSaving ? 'Guardando...' : 'Guardar Nota'}
+        </Button>
       </div>
     </Modal>
   );

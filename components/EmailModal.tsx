@@ -205,16 +205,8 @@ const EmailModal: React.FC<EmailModalProps> = ({ isOpen, onClose, lead, template
       if (error) throw error;
       if (data && data.error) throw new Error(data.error);
 
-      // Register Follow Up
-      await (supabase as any).from('follow_ups').insert({
-        lead_id: lead.id,
-        notes: `✉️ Correo enviado (Sistema): ${finalSubject}`,
-        date: new Date().toISOString(),
-        // @ts-ignore
-        created_by: currentUser?.id
-      });
-
-      onMessageSent(lead.id, `✉️ Correo enviado: ${finalSubject}`);
+      // Registrar nota única mediante callback centralizado (sincroniza BD + UI)
+      onMessageSent(lead.id, `✉️ Correo enviado (Sistema): ${finalSubject}`);
       alert("Correo enviado exitosamente.");
       onClose();
     } catch (err: any) {

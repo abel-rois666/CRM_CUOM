@@ -46,7 +46,7 @@ interface LeadDetailModalProps {
     licenciaturas: Licenciatura[];
     turnos: Turno[];
     whatsappTemplates?: WhatsAppTemplate[]; // [NEW] Plantillas locales CRM
-    onAddFollowUp: (leadId: string, followUp: Omit<FollowUp, 'id' | 'lead_id'>) => void;
+    onAddFollowUp: (leadId: string, followUp: Omit<FollowUp, 'id' | 'lead_id' | 'created_at'>) => Promise<boolean> | void;
     onDeleteFollowUp: (leadId: string, followUpId: string) => void;
     onUpdateLead: (leadId: string, updates: Partial<Lead>) => void;
     onSaveAppointment: (leadId: string, appointment: Omit<Appointment, 'id' | 'status' | 'lead_id' | 'created_at' | 'updated_at'>, appointmentIdToEdit?: string) => void;
@@ -328,11 +328,14 @@ const LeadDetailModal: React.FC<LeadDetailModalProps> = ({ isOpen, onClose, lead
         // 1. Cambios en Leads
         const leadChanges: any[] = [];
         if (lead?.follow_ups) {
-            lead.follow_ups.filter(f => f.notes.includes('TRANSICIÓN DE ASESOR')).forEach(f => {
+            lead.follow_ups.filter(f => (f.notes || '').includes('TRANSICIÓN DE ASESOR')).forEach(f => {
+                const transferAuthor = typeof f.created_by === 'object' && f.created_by !== null
+                    ? f.created_by.full_name
+                    : (advisors.find(a => a.id === f.created_by)?.full_name || 'Desconocido');
                 leadChanges.push({
                     type: 'transfer',
                     actionDate: new Date(f.created_at || f.date),
-                    user: f.created_by?.full_name || 'Desconocido',
+                    user: transferAuthor || 'Desconocido',
                     data: f
                 });
             });
@@ -352,22 +355,26 @@ const LeadDetailModal: React.FC<LeadDetailModalProps> = ({ isOpen, onClose, lead
         // 2. Notas
         const notes: any[] = [];
         if (lead?.follow_ups) {
-            lead.follow_ups.filter(f => !f.notes.includes('TRANSICIÓN DE ASESOR')).forEach(f => {
-                const contactDateStr = f.date;
+            lead.follow_ups.filter(f => !(f.notes || '').includes('TRANSICIÓN DE ASESOR')).forEach(f => {
+                const contactDateStr = f.date || f.created_at || new Date().toISOString();
                 let contactDateDisplay: Date;
 
                 if (contactDateStr.includes('T')) {
                     contactDateDisplay = new Date(contactDateStr);
                 } else {
                     const [y, m, d] = contactDateStr.split('-').map(Number);
-                    contactDateDisplay = new Date(y, m - 1, d, 12, 0, 0);
+                    contactDateDisplay = new Date(y, (m || 1) - 1, d || 1, 12, 0, 0);
                 }
+
+                const authorName = typeof f.created_by === 'object' && f.created_by !== null
+                    ? f.created_by.full_name
+                    : (advisors.find(a => a.id === f.created_by)?.full_name || 'Desconocido');
 
                 notes.push({
                     type: 'note',
-                    actionDate: new Date(f.created_at || f.date),
+                    actionDate: new Date(f.created_at || f.date || Date.now()),
                     contactDate: contactDateDisplay,
-                    user: f.created_by?.full_name || 'Desconocido',
+                    user: authorName || 'Desconocido',
                     data: f
                 });
             });
@@ -557,15 +564,17 @@ const LeadDetailModal: React.FC<LeadDetailModalProps> = ({ isOpen, onClose, lead
         }
     };
 
-    const handleSaveWASummaryAsNote = () => {
+    const handleSaveWASummaryAsNote = async () => {
         if (!waSummary || !lead) return;
         const today = new Date();
         today.setHours(12, 0, 0, 0);
-        onAddFollowUp(lead.id, {
+        const saved = await onAddFollowUp(lead.id, {
             date: today.toISOString(),
             notes: `🤖 Resumen IA de conversación WhatsApp:\n${waSummary}`,
         });
-        setWaSummarySaved(true);
+        if (saved !== false) {
+            setWaSummarySaved(true);
+        }
     };
 
     if (!lead) return null;
@@ -1268,17 +1277,17 @@ const LeadDetailModal: React.FC<LeadDetailModalProps> = ({ isOpen, onClose, lead
                     <FollowUpFormModal
                         isOpen={isFollowUpModalOpen}
                         onClose={() => setFollowUpModalOpen(false)}
-                        onSave={(data) => {
+                        onSave={async (data) => {
                             const [year, month, day] = data.date.split('-').map(Number);
                             const localDate = new Date(year, month - 1, day);
                             localDate.setHours(12, 0, 0, 0);
 
-                            onAddFollowUp(lead.id, {
+                            const result = await onAddFollowUp(lead.id, {
                                 date: localDate.toISOString(),
                                 notes: data.notes,
                                 interaction_types: data.interaction_types
                             });
-                            setFollowUpModalOpen(false);
+                            return result !== false;
                         }}
                     />
                 )

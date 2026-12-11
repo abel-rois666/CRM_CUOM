@@ -76,7 +76,8 @@ function normalizeColor(c: string) {
 const ActivityReportModal: React.FC<ActivityReportModalProps> = ({
     isOpen, onClose, currentUser, advisors, statuses,
 }) => {
-    const today = new Date().toISOString().split('T')[0];
+    const nowLocal = new Date();
+    const today = `${nowLocal.getFullYear()}-${String(nowLocal.getMonth() + 1).padStart(2, '0')}-${String(nowLocal.getDate()).padStart(2, '0')}`;
     const isAdminOrMod = currentUser?.role === 'admin' || currentUser?.role === 'moderator';
 
     const [startDate, setStartDate] = useState(today);
@@ -137,7 +138,7 @@ const ActivityReportModal: React.FC<ActivityReportModalProps> = ({
             // 3. Notas
             let q3 = (supabase as any)
                 .from('follow_ups')
-                .select('id, lead_id, notes, created_at, interaction_types, leads(first_name, paternal_last_name, advisor_id)')
+                .select('id, lead_id, notes, created_at, created_by, interaction_types, leads(first_name, paternal_last_name, advisor_id)')
                 .gte('created_at', from).lte('created_at', to);
             const { data: notesData, error: e3 } = await q3;
             if (e3) throw e3;
@@ -173,8 +174,22 @@ const ActivityReportModal: React.FC<ActivityReportModalProps> = ({
             });
 
             (notesData || []).forEach((n: any) => {
-                const advisorId = n.leads?.advisor_id || '';
-                push({ id: `fu-${seq++}`, leadId: n.lead_id, leadName: n.leads ? `${n.leads.first_name} ${n.leads.paternal_last_name}` : 'Lead eliminado', advisorId, advisorName: advisorMap.get(advisorId) || 'Sin Asignar', type: 'note_added', detail: n.notes || '', timestamp: n.created_at, interactionTypes: n.interaction_types });
+                const leadAdvisorId = n.leads?.advisor_id || '';
+                const noteAuthorId = n.created_by || '';
+                const effectiveAdvisorId = serverAdvisorId && (noteAuthorId === serverAdvisorId || leadAdvisorId === serverAdvisorId)
+                    ? serverAdvisorId
+                    : (leadAdvisorId || noteAuthorId);
+                push({
+                    id: `fu-${seq++}`,
+                    leadId: n.lead_id,
+                    leadName: n.leads ? `${n.leads.first_name} ${n.leads.paternal_last_name}` : 'Lead eliminado',
+                    advisorId: effectiveAdvisorId,
+                    advisorName: advisorMap.get(noteAuthorId || leadAdvisorId) || 'Sin Asignar',
+                    type: 'note_added',
+                    detail: n.notes || '',
+                    timestamp: n.created_at,
+                    interactionTypes: n.interaction_types
+                });
             });
 
             (apptData || []).forEach((a: any) => {
