@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, ReactNode } from 'react';
+import React, { createContext, useContext, useState, useCallback, ReactNode } from 'react';
 
 // Define available modal keys for type safety
 export type ModalKey =
@@ -23,7 +23,7 @@ type ModalsMap = Record<ModalKey, ModalState>;
 interface ModalContextType {
     modals: ModalsMap;
     openModal: (key: ModalKey, data?: any) => void;
-    updateModalData: (key: ModalKey, data: any) => void;
+    updateModalData: (key: ModalKey, dataOrUpdater: any | ((prevData: any) => any)) => void;
     closeModal: (key: ModalKey) => void;
     closeAllModals: () => void;
 }
@@ -46,30 +46,36 @@ const ModalContext = createContext<ModalContextType | undefined>(undefined);
 export const ModalProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
     const [modals, setModals] = useState<ModalsMap>(defaultState);
 
-    const openModal = (key: ModalKey, data?: any) => {
+    const openModal = useCallback((key: ModalKey, data?: any) => {
         setModals(prev => ({
             ...prev,
             [key]: { isOpen: true, data }
         }));
-    };
+    }, []);
 
-    const updateModalData = (key: ModalKey, data: any) => {
-        setModals(prev => ({
-            ...prev,
-            [key]: { ...prev[key], data }
-        }));
-    };
+    const updateModalData = useCallback((key: ModalKey, dataOrUpdater: any | ((prevData: any) => any)) => {
+        setModals(prev => {
+            const currentModal = prev[key];
+            const nextData = typeof dataOrUpdater === 'function'
+                ? dataOrUpdater(currentModal.data)
+                : dataOrUpdater;
+            return {
+                ...prev,
+                [key]: { ...currentModal, data: nextData }
+            };
+        });
+    }, []);
 
-    const closeModal = (key: ModalKey) => {
+    const closeModal = useCallback((key: ModalKey) => {
         setModals(prev => ({
             ...prev,
             [key]: { isOpen: false, data: undefined }
         }));
-    };
+    }, []);
 
-    const closeAllModals = () => {
+    const closeAllModals = useCallback(() => {
         setModals(defaultState);
-    };
+    }, []);
 
     return (
         <ModalContext.Provider value={{ modals, openModal, updateModalData, closeModal, closeAllModals }}>
